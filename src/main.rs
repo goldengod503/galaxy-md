@@ -2,17 +2,27 @@ use std::path::PathBuf;
 
 use cosmic::app::Settings;
 use cosmic::iced::border;
+use cosmic::iced_core::event::{self, Event};
+use cosmic::iced_core::keyboard;
+use cosmic::iced_core::layout::{self, Layout};
+use cosmic::iced_core::mouse::{self, ScrollDelta};
+use cosmic::iced_core::overlay;
+use cosmic::iced_core::renderer;
 use cosmic::iced_core::text::Highlight;
-use cosmic::iced_core::{padding, Background, Color, Length};
+use cosmic::iced_core::time::Instant;
+use cosmic::iced_core::touch;
+use cosmic::iced_core::widget::operation::{self, Operation};
+use cosmic::iced_core::widget::{tree, Id, Tree, Widget};
+use cosmic::iced_core::window;
+use cosmic::iced_core::{
+    padding, Background, Clipboard, Color, Length, Rectangle, Shell, Size, Vector,
+};
 use cosmic::iced_runtime::Appearance;
-use cosmic::iced_core::mouse::ScrollDelta;
-use cosmic::iced_core::widget::Id as ScrollId;
 use cosmic::iced_widget::container;
-use cosmic::iced_widget::scrollable::{scroll_by, AbsoluteOffset};
+use cosmic::iced_widget::scrollable::AbsoluteOffset;
 use cosmic::iced_widget::text_editor as ied_text_editor;
-use cosmic::iced_widget::Stack;
 use cosmic::theme;
-use cosmic::widget::{markdown, mouse_area, scrollable, text_editor, Space};
+use cosmic::widget::{markdown, scrollable, text_editor};
 use cosmic::{executor, prelude::*, Core};
 
 // Tokyo Night palette (Night variant) — mirrors enkia.tokyo-night.
@@ -28,11 +38,361 @@ const fn tn(hex: u32) -> Color {
 // Cap on the markdown file size we will read into memory (10 MB).
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
-// Smooth-scroll tuning. SCROLL_STEP mirrors the offset the built-in scrollable
-// applies per wheel line (scrollable.rs:923-953, a hardcoded 60px); SCROLL_EASE
-// is the fraction of the remaining distance consumed each animation frame.
-const SCROLL_STEP: f32 = 60.0;
-const SCROLL_EASE: f32 = 0.18;
+// Smooth-scroll tuning. SCROLL_STEP is the distance per wheel line in logical
+// pixels; SCROLL_INITIAL_FRACTION applies an immediate chunk on the wheel tick
+// itself for zero input latency; SCROLL_DECAY_RATE is the per-second
+// exponential decay rate (~135ms settle, identical across 60/120/144/240Hz).
+const SCROLL_STEP: f32 = 80.0;
+const SCROLL_INITIAL_FRACTION: f32 = 0.30;
+const SCROLL_DECAY_RATE: f32 = 24.0;
+const SCROLL_SNAP_THRESHOLD: f32 = 0.5;
+const SCROLL_MAX_DT: f32 = 0.05;
+
+// Accumulates a new wheel delta into the pending scroll distance. Reversing
+// direction discards leftover opposite momentum so direction changes feel
+// immediate with no dead-zone.
+fn accumulate_scroll_delta(pending: f32, delta: f32) -> f32 {
+    if pending != 0.0 && pending.signum() != delta.signum() {
+        delta
+    } else {
+        pending + delta
+    }
+}
+
+// Frame-rate-independent exponential easing step: returns `(step, remaining)`.
+fn scroll_easing_step(pending: f32, dt_secs: f32) -> (f32, f32) {
+    if pending.abs() <= SCROLL_SNAP_THRESHOLD {
+        return (pending, 0.0);
+    }
+    let dt = dt_secs.clamp(0.0, SCROLL_MAX_DT);
+    if dt == 0.0 {
+        return (0.0, pending);
+    }
+    let alpha = 1.0 - (-SCROLL_DECAY_RATE * dt).exp();
+    let step = pending * alpha;
+    let remaining = pending - step;
+    if remaining.abs() <= SCROLL_SNAP_THRESHOLD {
+        (pending, 0.0)
+    } else {
+        (step, remaining)
+    }
+}
+
+// Direct O(1) Operation that scrolls the wrapped outer Scrollable without
+// recursing into the markdown subtree, and reports when the scroll hits an
+// edge so easing terminates immediately instead of spinning against bounds.
+struct ScrollStep {
+    dy: f32,
+    hit_edge: bool,
+}
+
+impl Operation for ScrollStep {
+    fn container(
+        &mut self,
+        _id: Option<&Id>,
+        _bounds: Rectangle,
+        _operate_on_children: &mut dyn FnMut(&mut dyn Operation),
+    ) {
+        // Do not recurse into markdown children; the target Scrollable is our
+        // immediate child widget.
+    }
+
+    fn scrollable(
+        &mut self,
+        state: &mut dyn operation::Scrollable,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+    ) {
+        let max_y = (content_bounds.height - bounds.height).max(0.0);
+        if (self.dy < 0.0 && translation.y <= 0.0)
+            || (self.dy > 0.0 && translation.y >= max_y)
+        {
+            self.hit_edge = true;
+            return;
+        }
+        state.scroll_by(
+            AbsoluteOffset { x: 0.0, y: self.dy },
+            bounds,
+            content_bounds,
+        );
+        let next_y = (translation.y + self.dy).clamp(0.0, max_y);
+        if (self.dy < 0.0 && next_y <= 0.0)
+            || (self.dy > 0.0 && next_y >= max_y)
+        {
+            self.hit_edge = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SmoothScrollState {
+    pending_y: f32,
+    last_frame: Option<Instant>,
+    modifiers: keyboard::Modifiers,
+}
+
+// Wraps a vertical Scrollable to ease discrete mouse-wheel detents entirely
+// inside the widget event loop. Because no App::Message is emitted, scrolling
+// never triggers App::view(), widget-tree diffing, or full-document layout.
+struct SmoothScroll<'a, Message> {
+    content: Element<'a, Message>,
+}
+
+impl<'a, Message> SmoothScroll<'a, Message> {
+    fn new(content: impl Into<Element<'a, Message>>) -> Self {
+        Self {
+            content: content.into(),
+        }
+    }
+
+    fn apply_step(
+        &self,
+        child_tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dy: f32,
+    ) -> bool {
+        let mut op = ScrollStep {
+            dy,
+            hit_edge: false,
+        };
+        self.content
+            .as_widget()
+            .operate(child_tree, layout, renderer, &mut op);
+        op.hit_edge
+    }
+}
+
+impl<'a, Message> Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for SmoothScroll<'a, Message>
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SmoothScrollState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SmoothScrollState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &cosmic::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        let state = tree.state.downcast_mut::<SmoothScrollState>();
+
+        match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = modifiers;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                // Cancel residual wheel easing so scrollbar drags / touch
+                // input never fight momentum.
+                state.pending_y = 0.0;
+                state.last_frame = None;
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta })
+                if cursor.is_over(layout.bounds()) =>
+            {
+                match delta {
+                    ScrollDelta::Lines { y, .. }
+                        if y != 0.0 && !state.modifiers.shift() =>
+                    {
+                        let delta_y = -y * SCROLL_STEP;
+                        state.pending_y =
+                            accumulate_scroll_delta(state.pending_y, delta_y);
+
+                        let (initial, remaining) =
+                            if state.pending_y.abs() <= SCROLL_SNAP_THRESHOLD {
+                                (state.pending_y, 0.0)
+                            } else {
+                                let s = state.pending_y * SCROLL_INITIAL_FRACTION;
+                                (s, state.pending_y - s)
+                            };
+
+                        let hit_edge = self.apply_step(
+                            &mut tree.children[0],
+                            layout,
+                            renderer,
+                            initial,
+                        );
+                        if hit_edge || remaining.abs() <= SCROLL_SNAP_THRESHOLD {
+                            state.pending_y = 0.0;
+                            state.last_frame = None;
+                        } else {
+                            state.pending_y = remaining;
+                            state.last_frame = Some(Instant::now());
+                            shell.request_redraw(window::RedrawRequest::NextFrame);
+                        }
+                        return event::Status::Captured;
+                    }
+                    ScrollDelta::Pixels { .. } => {
+                        state.pending_y = 0.0;
+                        state.last_frame = None;
+                    }
+                    _ => {}
+                }
+            }
+            Event::Window(window::Event::RedrawRequested(now))
+                if state.pending_y != 0.0 =>
+            {
+                let dt = state
+                    .last_frame
+                    .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f32());
+                state.last_frame = Some(now);
+
+                let (step, remaining) = scroll_easing_step(state.pending_y, dt);
+                let hit_edge = if step != 0.0 {
+                    self.apply_step(&mut tree.children[0], layout, renderer, step)
+                } else {
+                    false
+                };
+
+                if hit_edge || remaining == 0.0 {
+                    state.pending_y = 0.0;
+                    state.last_frame = None;
+                } else {
+                    state.pending_y = remaining;
+                    shell.request_redraw(window::RedrawRequest::NextFrame);
+                }
+            }
+            _ => {}
+        }
+
+        self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        )
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            translation,
+        )
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut cosmic::iced_core::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            dnd_rectangles,
+        );
+    }
+}
+
+impl<'a, Message: 'a> From<SmoothScroll<'a, Message>> for Element<'a, Message> {
+    fn from(widget: SmoothScroll<'a, Message>) -> Self {
+        Element::new(widget)
+    }
+}
 
 const TN_BG: Color = tn(0x1a1b26);
 const TN_BG_DARK: Color = tn(0x16161e);
@@ -58,12 +418,6 @@ struct App {
     source: String,
     path: PathBuf,
     selectable_mode: bool,
-    // Smooth-scroll state. A transparent overlay captures wheel events so the
-    // scrollable never instant-jumps; `scroll_pending` holds the offset delta
-    // still to be applied, drained toward zero each frame while animating.
-    scroll_id: ScrollId,
-    scroll_pending: f32,
-    scroll_animating: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,10 +429,6 @@ enum Message {
     FileLoaded(Result<String, String>),
     EditorAction(text_editor::Action),
     ToggleSelectable,
-    // A wheel/trackpad scroll captured by the overlay before the scrollable
-    // sees it. AnimateScroll is one frame tick of the easing loop.
-    Wheel(ScrollDelta),
-    AnimateScroll,
 }
 
 // Group markdown items into sections (heading + following body) so the body
@@ -308,9 +658,6 @@ impl cosmic::Application for App {
             source: String::new(),
             path,
             selectable_mode: false,
-            scroll_id: ScrollId::new("md-body"),
-            scroll_pending: 0.0,
-            scroll_animating: false,
         };
         app.load(source);
         (app, cosmic::app::Task::none())
@@ -387,51 +734,13 @@ impl cosmic::Application for App {
                     self.rebuild_editor_content();
                 }
             }
-            Message::Wheel(delta) => match delta {
-                // Wheel detents arrive as discrete lines; replicate the widget's
-                // 60px/line mapping (negated to match its offset convention) but
-                // route it through the easing accumulator instead of jumping.
-                ScrollDelta::Lines { y, .. } => {
-                    self.scroll_pending += -SCROLL_STEP * y;
-                    self.scroll_animating = true;
-                }
-                // Trackpads already deliver smooth pixel deltas; apply them
-                // immediately so we don't add latency to input that's fine.
-                ScrollDelta::Pixels { x, y } => {
-                    return scroll_by(
-                        self.scroll_id.clone(),
-                        AbsoluteOffset { x: -x, y: -y },
-                    );
-                }
-            },
-            Message::AnimateScroll => {
-                // Consume a fraction of the remaining distance; snap the last
-                // sub-pixel tail so the animation terminates and the frames
-                // subscription can switch off.
-                let step = if self.scroll_pending.abs() <= 1.0 {
-                    std::mem::take(&mut self.scroll_pending)
-                } else {
-                    let s = self.scroll_pending * SCROLL_EASE;
-                    self.scroll_pending -= s;
-                    s
-                };
-                if self.scroll_pending == 0.0 {
-                    self.scroll_animating = false;
-                }
-                if step != 0.0 {
-                    return scroll_by(
-                        self.scroll_id.clone(),
-                        AbsoluteOffset { x: 0.0, y: step },
-                    );
-                }
-            }
         }
         cosmic::app::Task::none()
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Self::Message> {
         let target = self.path.clone();
-        let watcher = cosmic::iced::Subscription::run_with_id(
+        cosmic::iced::Subscription::run_with_id(
             "file-watcher",
             cosmic::iced_futures::stream::channel(1, move |mut sender| {
                 let target = target.clone();
@@ -495,18 +804,7 @@ impl cosmic::Application for App {
                     }
                 }
             }),
-        );
-
-        // Only tick every frame while a wheel animation is in flight, so an
-        // idle viewer isn't woken 60 times a second.
-        if self.scroll_animating {
-            cosmic::iced::Subscription::batch([
-                watcher,
-                cosmic::iced::window::frames().map(|_| Message::AnimateScroll),
-            ])
-        } else {
-            watcher
-        }
+        )
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
@@ -548,19 +846,7 @@ impl cosmic::Application for App {
                 .padding(24)
                 .width(Length::Fill);
 
-            let scroller = scrollable(body).id(self.scroll_id.clone());
-
-            // Transparent overlay on top of the scrollable: it captures wheel
-            // events (feeding the easing loop) but returns Ignored for clicks
-            // and drags, so links and the scrollbar still work underneath.
-            let overlay = mouse_area(Space::new(Length::Fill, Length::Fill))
-                .on_scroll(Message::Wheel);
-
-            let stacked = Stack::with_children(vec![scroller.into(), overlay.into()])
-                .width(Length::Fill)
-                .height(Length::Fill);
-
-            root_container(stacked)
+            root_container(SmoothScroll::new(scrollable(body)))
         }
     }
 }
@@ -627,7 +913,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::markdown_to_plain_text;
+    use super::{accumulate_scroll_delta, markdown_to_plain_text, scroll_easing_step};
 
     #[test]
     fn table_serializes_as_pipe_separated_rows() {
@@ -693,5 +979,63 @@ mod tests {
         let out = markdown_to_plain_text("---\ntitle: Hidden\n---\n\nBody text");
 
         assert_eq!(out, "Body text");
+    }
+
+    #[test]
+    fn scroll_easing_is_framerate_independent() {
+        let start = 80.0_f32;
+        let dt_60hz = 1.0 / 60.0;
+        let dt_120hz = 1.0 / 120.0;
+
+        let (step_60, rem_60) = scroll_easing_step(start, dt_60hz);
+        let (step_120_a, rem_120_a) = scroll_easing_step(start, dt_120hz);
+        let (step_120_b, rem_120_b) = scroll_easing_step(rem_120_a, dt_120hz);
+
+        assert!((step_60 - (step_120_a + step_120_b)).abs() < 1e-4);
+        assert!((rem_60 - rem_120_b).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scroll_easing_settles_snappily_to_zero() {
+        let mut pending = 80.0_f32;
+        let mut total = 0.0_f32;
+        let mut frames = 0;
+
+        while pending != 0.0 && frames < 30 {
+            let (step, next) = scroll_easing_step(pending, 1.0 / 60.0);
+            total += step;
+            pending = next;
+            frames += 1;
+        }
+
+        assert_eq!(pending, 0.0);
+        assert!((total - 80.0).abs() < 1e-4);
+        assert!(frames <= 15, "settled too slowly: {frames} frames");
+    }
+
+    #[test]
+    fn scroll_easing_zero_dt_does_not_double_step() {
+        let (step, remaining) = scroll_easing_step(60.0, 0.0);
+
+        assert_eq!(step, 0.0);
+        assert_eq!(remaining, 60.0);
+    }
+
+    #[test]
+    fn scroll_easing_is_symmetric_for_up_and_down() {
+        let (down_step, down_rem) = scroll_easing_step(80.0, 1.0 / 60.0);
+        let (up_step, up_rem) = scroll_easing_step(-80.0, 1.0 / 60.0);
+
+        assert_eq!(down_step, -up_step);
+        assert_eq!(down_rem, -up_rem);
+    }
+
+    #[test]
+    fn scroll_accumulation_resets_immediately_on_direction_reversal() {
+        let same_dir = accumulate_scroll_delta(80.0, 80.0);
+        let reversed = accumulate_scroll_delta(80.0, -80.0);
+
+        assert_eq!(same_dir, 160.0);
+        assert_eq!(reversed, -80.0);
     }
 }

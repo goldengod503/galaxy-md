@@ -1,6 +1,6 @@
 [package]
 name = "galaxy-md"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.90"
 description = "A fast, minimal markdown viewer built for COSMIC desktop"
@@ -22,7 +22,7 @@ assets = [
 git = "https://github.com/pop-os/libcosmic.git"
 rev = "a37be90e811f365273bf632bf7090b63a368f092"
 default-features = false
-features = ["markdown", "highlighter", "tokio", "winit"]
+features = ["markdown", "highlighter", "tokio", "winit", "wgpu"]
 
 [dependencies]
 notify = "8"
